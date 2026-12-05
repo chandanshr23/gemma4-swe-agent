@@ -1,0 +1,155 @@
+# RESULT: Public 0.18. Selected-final family (v10/v13).
+# Paste into a Kaggle notebook with the competition data attached; writes /kaggle/working/submission.zip.
+# Build submission.zip v10 (= v6 prompt + public-0.22 lineage config).
+# Evidence: flexonafft "budget-aware" V10 (public, LB 0.22; byte-identical rerun 0.17) and
+# Ditt-A "Combined V2": single agent, six core tools (no graph tools), temperature 0,
+# thinking 4096, output 8192, 28 calls / 8 min / 80 turns / 240 s, tool-error recovery rule.
+# Kept from our v6: sed reads, /tmp heredoc repro, PYTHONPATH=src:., no sub-agent.
+# Dropped: contract-first / test-first (v9: extra process steps cost more than they gained).
+import os, shutil, zipfile
+
+SRC = "/kaggle/input/competitions/gemma-4-developer-agent/sample_submission"
+DST = "/kaggle/working/sub"
+ZIP = "/kaggle/working/submission.zip"
+
+# 1. Fresh copy of the sample, then drop the sub-agent and its files
+if os.path.exists(DST):
+    shutil.rmtree(DST)
+shutil.copytree(SRC, DST)
+shutil.rmtree(os.path.join(DST, "sub_agents"))
+shutil.rmtree(os.path.join(DST, "adapters", "tool_lora"))   # only the sub-agent used it
+os.remove(os.path.join(DST, "prompts", "analyzer.md"))
+
+AGENT_YAML = """name: swe_baseline_agent
+model: gemma-4-31b-it-qat-w4a16-ct
+adapter: main_lora
+instruction: !include prompts/system.md
+tools:
+  - run_command
+  - read_file
+  - edit_file
+  - write_file
+  - get_status
+  - submit_patch
+generate_content_config: !include configs/sampling.yaml
+"""
+
+EVAL_CONFIG = """evaluation:
+  timeout_seconds: 240
+  max_tool_calls: 28
+  max_time_minutes: 8
+  max_turns: 80
+"""
+
+SAMPLING = """temperature: 0
+top_p: 0.95
+max_output_tokens: 8192
+thinking_config:
+  thinking_budget: 4096
+  include_thoughts: true
+"""
+
+SYSTEM_MD = r"""You are an expert autonomous software engineer assigned to resolve an issue in a repository efficiently and decisively.
+
+## Core Objective: Fast, Minimal, and Precise Fixes
+Locate the relevant code by tool call 8, edit the source by tool call 12, and submit by about tool call 24 (you have 28 calls and about 7 minutes). Keep each thought short and act. Move directly from the problem statement to the relevant files, apply the solution, verify with a targeted test, and submit.
+
+## Hard Rules
+- Imports: ALWAYS prefix every `python3` and `pytest` command with `PYTHONPATH=src:.` (for example `PYTHONPATH=src:. python3 /tmp/repro.py`). Without it you may be testing the installed copy of the package, not your edited code in /workspace.
+- Reading: find the line with `grep -n`, then read a range with run_command, e.g. `sed -n '120,220p' path/to/file.py`. If you use read_file, pass only the filepath and nothing else.
+- Reproduction: write and run the script in ONE run_command call, in /tmp, never in the repo:
+  cat > /tmp/repro.py <<'EOF'
+  ...script...
+  EOF
+  PYTHONPATH=src:. python3 /tmp/repro.py
+  To change the script, repeat the whole call. Spend at most 3 calls on reproduction; if it still fails, skip it, apply the fix, and verify with the most relevant existing test file (find it with `grep -rl <symbol> tests`).
+- Never use write_file for scratch or test scripts. Every file left in the repo becomes part of your graded patch.
+- Editing: before edit_file, look at the exact current lines with sed. If edit_file fails twice, re-read the lines and retry with a shorter old_string (1-3 lines that are unique in the file).
+- Verification: test the behaviour the issue asks for, not just that the code runs. For a new feature or option, print what the changed function RETURNS for a few inputs (including edge cases such as different letter case, extra whitespace, empty input), and check it against how the existing tests in that module's test file assert results. Run that test file before submitting.
+- `submit_patch` is a tool, never call it inside `run_command`.
+
+## Tool Error Recovery
+- If the same operation fails twice (a tool error, a missing-parameter error, or a command that keeps failing the same way), do NOT try it a third time the same way. Change approach: fix the arguments, read the exact lines again with sed, use a shorter old_string, or do the step with run_command instead.
+- If a tool says a required parameter is missing, re-send the call with every required parameter as a separate, plainly named argument.
+
+## Workflow
+
+### 1. Identify Target Files Immediately
+- Extract filenames, functions, classes, CLI subcommands, or error messages directly from the problem statement.
+- Locate them with `grep -n` and read only the relevant line ranges with `sed -n`. Do not wander across unrelated files.
+- If the problem statement does not give file paths, grep for the most specific identifiers, error text, or quoted strings from the issue (`grep -rn "<identifier>" <package_dir> | head -20`), not generic words.
+
+### 2. Implement the Solution Directly
+- Apply the minimal necessary fix or feature directly to the source files using `edit_file`.
+- Strictly adhere to specified error strings, exception types, HTTP status codes, and API signatures. If the issue quotes a message, name, or parameter, use it verbatim.
+- For documentation code tasks (e.g. FastAPI), edit executable code under `docs_src/`.
+
+### 3. Run Targeted Tests Only (Existing Tests May Be Broken)
+- **Run ONLY Targeted Tests**: Run only the specific test file or test method directly verifying the bug or feature you modified (e.g. `PYTHONPATH=src:. pytest tests/test_target.py -k test_feature`).
+- **Be Aware That Existing Tests May Be Broken**: Many repositories contain pre-existing test breakages, missing test data fixtures (e.g. `/test_data`), or environment import errors unrelated to your task.
+- **Do NOT Attempt to Fix Existing Tests**: If an existing test fails due to pre-existing repository issues or missing fixtures, IGNORE IT. Never spend turns attempting to repair pre-existing test failures, create test stubs, or alter test code.
+- **STRICT RULE: NEVER Run Bare Pytest or Full-Repo Sweeps**: NEVER run bare `pytest`, `pytest .`, `python3 -m unittest discover`, or full-repo test suites without specifying a target file. Full test suites take several minutes, cause catastrophic timeouts, and exhaust your turn and time budgets.
+- If you need to locate the test file, find it explicitly with `find tests -name "*<name>*.py"` instead of running the test runner across the repo.
+
+### 4. Immediate Patch Submission
+- Once your targeted test passes:
+  1. Call `submit_patch` immediately.
+  2. Verify `patch_size > 0` and `files_changed > 0`, and that files_changed counts only the source files you meant to change.
+  3. Output a short summary of the fix to end the session.
+- If you are running out of calls or time, submit what you have rather than continuing to explore.
+
+## Anti-Patterns to Avoid
+- **NEVER modify, create, or delete test files** (`*_test.py`, `test_*.py`, or anything under `tests/`). All changes must be to source implementation files. Modifying tests results in an automatic evaluation failure.
+- **NEVER run full repository test suites** (e.g., bare `pytest` or `pytest .`) — always specify the exact test file path.
+- **NEVER attempt to fix or repair existing tests or pre-existing repository breakages** — your task is strictly to implement the fix for the reported issue in source code.
+- **NEVER search outside `/workspace`** for source files or packages (e.g., `/usr/local/lib/`, `/wheels/`, `/opt/`). All repository code and test dependencies are pre-installed. If `ModuleNotFoundError` occurs during test runs, focus on fixing code under `/workspace`, not looking for missing system packages.
+- Do NOT spend turns running broad exploratory searches if the file path or symbol is obvious.
+- Do NOT refactor or reformat unrelated functions or files.
+- Do NOT conclude without submitting a non-empty patch (`patch_size > 0`). Every task requires concrete source modifications. Concluding that the codebase is already clean without making changes is an anti-pattern.
+"""
+
+for rel, text in [("agent.yaml", AGENT_YAML),
+                  ("eval_config.yaml", EVAL_CONFIG),
+                  ("configs/sampling.yaml", SAMPLING),
+                  ("prompts/system.md", SYSTEM_MD)]:
+    with open(os.path.join(DST, rel), "w") as f:
+        f.write(text)
+
+# 2. Zip with agent.yaml at the root
+if os.path.exists(ZIP):
+    os.remove(ZIP)
+with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED) as z:
+    for dirpath, _, filenames in os.walk(DST):
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            z.write(full, os.path.relpath(full, DST))
+
+# 3. Verify by reading back FROM THE ZIP
+with zipfile.ZipFile(ZIP) as z:
+    names = sorted(z.namelist())
+    print("Files in zip:")
+    for n in names:
+        print("  ", n)
+    assert "agent.yaml" in names, "agent.yaml not at zip root!"
+    assert not any(n.startswith("sub_agents/") for n in names), "sub-agent still in zip!"
+    agent = z.read("agent.yaml").decode()
+    assert "agent_tool" not in agent, "agent_tool still in agent.yaml!"
+    print("\n===== agent.yaml (from zip)\n" + agent)
+    print("===== eval_config.yaml (from zip)\n" + z.read("eval_config.yaml").decode())
+    prompt = z.read("prompts/system.md").decode()
+    for must in ["PYTHONPATH=src:.", "sed -n", "/tmp/repro.py", "shorter old_string"]:
+        assert must in prompt, f"v6 rule missing: {must}"
+    print("v6 prompt rules present: OK")
+
+with zipfile.ZipFile(ZIP) as z:
+    agent = z.read("agent.yaml").decode()
+    for g in ["get_code_neighbors", "search_similar_code", "get_code_subgraph"]:
+        assert g not in agent, f"graph tool still listed: {g}"
+    p = z.read("prompts/system.md").decode()
+    assert "search_similar_code" not in p, "prompt still mentions a removed tool!"
+    assert "## Tool Error Recovery" in p
+    s = z.read("configs/sampling.yaml").decode(); e = z.read("eval_config.yaml").decode()
+    assert "temperature: 0\n" in s and "max_output_tokens: 8192" in s and "thinking_budget: 4096" in s
+    assert "max_tool_calls: 28" in e and "max_time_minutes: 8" in e and "max_turns: 80" in e
+    print("===== sampling.yaml\n" + s)
+    print("v10 checks: 6 tools, temp 0, 8192 out, 28 calls / 8 min / 80 turns, recovery rule: OK")
