@@ -52,4 +52,4 @@ attached; it writes `/kaggle/working/submission.zip`.
 
 ## License
 
-Apache 2.0. Built with AI assistance (Claude).
+Apache 2.0.
